@@ -962,6 +962,26 @@ await this.tenant.run(async (tx) => {
 - A connection lost during a transaction rejects the work and is discarded; it does not crash the
   process. The pool enables TCP keep-alive. `statement_timeout`, `lock_timeout` and
   `idle_in_transaction_session_timeout` are set per role, by cadenway-ops.
+- When PostgreSQL ends the session between two statements (SQLSTATE `25P03` after
+  `idle_in_transaction_session_timeout`, `57P01` after a termination) or the socket fails, the
+  client reports the error outside any query, and the next statement only rejects with a generic
+  driver error. The runner keeps the first such error and appends a `TransactionConnectionLostError`
+  to the end of the cause chain of the rejection: the error you catch keeps its class and message,
+  and its `cause` chain then holds the backend error with its `code`. `phase` is `before-commit`
+  when the runner had not sent `COMMIT` (PostgreSQL did not commit the attempt) and `commit-sent`
+  otherwise (the outcome is unknown). The runner adds nothing when the chain already contains that
+  error, ends with a non-object cause, or ends with an object it cannot extend. It does not change
+  what is retried: the runner still retries only `40P01` and `40001`.
+
+  ```ts
+  function connectionLoss(error: unknown): TransactionConnectionLostError | undefined {
+    for (let link = error; link instanceof Error; link = link.cause) {
+      if (link instanceof TransactionConnectionLostError) return link;
+    }
+    return undefined;
+  }
+  ```
+
 - The system runner removes the filter: every query of a system transaction names the rows it
   means. Never use it to serve a request that carries an organization: that one goes through the
   tenant runner. A request without an organization (sign-up, sign-in, a route with an anonymous
