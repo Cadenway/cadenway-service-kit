@@ -73,8 +73,8 @@ export type TransactionConnectionPhase = 'before-commit' | 'commit-sent';
  * Records the first error the PostgreSQL client emitted while a runner held it in a transaction:
  * usually the backend's fatal error (for example SQLSTATE `25P03` after
  * `idle_in_transaction_session_timeout`, or `57P01` after a termination), or the socket failure.
- * The runner never throws it directly: it appends it to the cause chain of the error the attempt
- * rejects with, and keeps that error's class and message.
+ * The runner never throws it directly: it appends it to the end of the cause chain of the error the
+ * attempt rejects with, and keeps that error's class and message.
  */
 export class TransactionConnectionLostError extends Error {
   // #region Properties
@@ -88,6 +88,19 @@ export class TransactionConnectionLostError extends Error {
    * @readonly
    */
   public readonly phase: TransactionConnectionPhase;
+
+  /**
+   * Property connectionError
+   *
+   * @description
+   * First error the client emitted during the attempt, with its SQLSTATE `code` intact. It is also
+   * the `cause` unless it already appears earlier in the same cause chain: node-postgres can reject
+   * the active query with the very error it emits, and a `cause` back to it would form a cycle.
+   *
+   * @type {unknown}
+   * @readonly
+   */
+  public readonly connectionError: unknown;
   // #endregion
 
   // #region Constructor
@@ -95,21 +108,27 @@ export class TransactionConnectionLostError extends Error {
    * Constructor
    *
    * @description
-   * Wraps the error the client emitted, kept as `cause` with its SQLSTATE `code` intact.
+   * Records the phase and the error the client emitted.
    *
    * @param {TransactionConnectionPhase} phase - Point of the attempt at which the connection failed.
-   * @param {unknown} cause - First error the client emitted during the attempt.
+   * @param {unknown} connectionError - First error the client emitted during the attempt.
+   * @param {ErrorOptions | undefined} options - `cause` to set, normally `connectionError`; omitted when that error precedes this one in the chain.
    * @constructor
    */
-  public constructor(phase: TransactionConnectionPhase, cause: unknown) {
+  public constructor(
+    phase: TransactionConnectionPhase,
+    connectionError: unknown,
+    options?: ErrorOptions,
+  ) {
     super(
       phase === 'before-commit'
         ? 'The database connection failed before COMMIT was sent: the transaction was not committed.'
         : 'The database connection failed after COMMIT was sent: the outcome of the transaction is unknown.',
-      { cause },
+      options,
     );
     this.name = 'TransactionConnectionLostError';
     this.phase = phase;
+    this.connectionError = connectionError;
   }
   // #endregion
 }
@@ -118,26 +137,29 @@ export class TransactionConnectionLostError extends Error {
  * Function attachConnectionLoss
  *
  * @description
- * Appends the connection loss at the end of the cause chain of an attempt's rejection, so callers
- * keep the error they catch today and can still find the backend error. The rejection is left as
- * is when its chain already holds the emitted error or a connection loss, ends with a non-object
- * cause or a cycle, or when its last link is not an extensible object.
+ * Appends a `TransactionConnectionLostError` to the end of the cause chain of an attempt's
+ * rejection, so callers keep the error they catch today and can still find the phase and the
+ * backend error. Its `cause` is the emitted error unless the chain already holds that error,
+ * which keeps the chain acyclic. The rejection is left as is when its chain already holds a
+ * connection loss, ends with a non-object cause or a cycle, or when its last link is not an
+ * extensible object.
  *
  * @param {unknown} rejection - Error the work, the commit or the runner rejects the attempt with.
- * @param {TransactionConnectionLostError} loss - Connection loss recorded during the attempt.
+ * @param {{ readonly phase: TransactionConnectionPhase; readonly error: unknown }} lost - Phase and first error the client emitted during the attempt.
  */
-function attachConnectionLoss(rejection: unknown, loss: TransactionConnectionLostError): void {
+function attachConnectionLoss(
+  rejection: unknown,
+  lost: { readonly phase: TransactionConnectionPhase; readonly error: unknown },
+): void {
   const seen: Set<object> = new Set<object>();
+  let holdsEmitted: boolean = false;
   let last: object | undefined;
   let current: unknown = rejection;
   while (typeof current === 'object' && current !== null) {
-    if (
-      seen.has(current) ||
-      current === loss.cause ||
-      current instanceof TransactionConnectionLostError
-    ) {
+    if (seen.has(current) || current instanceof TransactionConnectionLostError) {
       return;
     }
+    holdsEmitted ||= current === lost.error;
     seen.add(current);
     last = current;
     current = 'cause' in current ? current.cause : undefined;
@@ -145,6 +167,11 @@ function attachConnectionLoss(rejection: unknown, loss: TransactionConnectionLos
   if (last === undefined || current !== undefined || !Object.isExtensible(last)) {
     return;
   }
+  const loss: TransactionConnectionLostError = new TransactionConnectionLostError(
+    lost.phase,
+    lost.error,
+    holdsEmitted ? undefined : { cause: lost.error },
+  );
   // Same attributes as the `cause` that the Error constructor defines.
   Reflect.defineProperty(last, 'cause', {
     value: loss,
@@ -188,7 +215,7 @@ async function acquireConnection(
  * Acquires a connection, sets its transaction-local RLS parameters, and runs the callback.
  * Invalidates the scope before commit or rollback and discards a connection that failed. When the
  * client emitted an error during the attempt, the rejection's cause chain ends with a
- * `TransactionConnectionLostError` holding the first such error and the phase it occurred in.
+ * `TransactionConnectionLostError` giving the phase and the first such error.
  *
  * @param {Pool} pool - PostgreSQL pool that owns the checked-out connection.
  * @param {TSchema | undefined} schema - Optional Drizzle schema for the scoped database.
@@ -212,17 +239,16 @@ export async function executeTransaction<TSchema extends DatabaseSchema, TResult
   let open: boolean = true;
   let broken: boolean = false;
   let commitSent: boolean = false;
-  let loss: TransactionConnectionLostError | undefined;
+  let lost: { readonly phase: TransactionConnectionPhase; readonly error: unknown } | undefined;
   let outcome: 'success' | 'error' = 'error';
   // The pool removes its own error listener while a connection is checked out. A backend error
   // that arrives between statements is only emitted here, and every later query then rejects with
-  // a generic error: keep the first one so the rejection can carry it.
+  // a generic error: keep the first one so the rejection can carry it. node-postgres emits before
+  // the active query rejects (it defers that rejection to the next tick), so the phase is recorded
+  // by the time the runner catches.
   const onConnectionError: (error: unknown) => void = (error: unknown): void => {
     broken = true;
-    loss ??= new TransactionConnectionLostError(
-      commitSent ? 'commit-sent' : 'before-commit',
-      error,
-    );
+    lost ??= { phase: commitSent ? 'commit-sent' : 'before-commit', error };
   };
   connection.on('error', onConnectionError);
   try {
@@ -268,8 +294,8 @@ export async function executeTransaction<TSchema extends DatabaseSchema, TResult
     } catch {
       broken = true;
     }
-    if (loss !== undefined) {
-      attachConnectionLoss(error, loss);
+    if (lost !== undefined) {
+      attachConnectionLoss(error, lost);
     }
     throw error;
   } finally {

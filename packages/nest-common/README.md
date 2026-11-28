@@ -966,17 +966,26 @@ await this.tenant.run(async (tx) => {
   `idle_in_transaction_session_timeout`, `57P01` after a termination) or the socket fails, the
   client reports the error outside any query, and the next statement only rejects with a generic
   driver error. The runner keeps the first such error and appends a `TransactionConnectionLostError`
-  to the end of the cause chain of the rejection: the error you catch keeps its class and message,
-  and its `cause` chain then holds the backend error with its `code`. `phase` is `before-commit`
-  when the runner had not sent `COMMIT` (PostgreSQL did not commit the attempt) and `commit-sent`
-  otherwise (the outcome is unknown). The runner adds nothing when the chain already contains that
-  error, ends with a non-object cause, or ends with an object it cannot extend. It does not change
-  what is retried: the runner still retries only `40P01` and `40001`.
+  as the last link of the cause chain of the rejection: the error you catch keeps its class and
+  message. `phase` is `before-commit` when the runner had not sent `COMMIT` (PostgreSQL did not
+  commit the attempt) and `commit-sent` otherwise (the outcome is unknown). `connectionError` is the
+  emitted error, with its `code`. It is also the loss's `cause`, except when the rejection already
+  holds it earlier in the chain: node-postgres rejects a query that was in flight, `COMMIT`
+  included, with the very error it emits, and the loss then has no `cause`, so the chain stays
+  acyclic. The runner adds nothing when the chain already contains a loss, ends with a non-object
+  cause, or ends with an object it cannot extend. It does not change what is retried: the runner
+  still retries only `40P01` and `40001`.
 
   ```ts
   function connectionLoss(error: unknown): TransactionConnectionLostError | undefined {
-    for (let link = error; link instanceof Error; link = link.cause) {
+    const seen = new Set<object>();
+    for (
+      let link: unknown = error;
+      typeof link === 'object' && link !== null && !seen.has(link);
+      link = 'cause' in link ? link.cause : undefined
+    ) {
       if (link instanceof TransactionConnectionLostError) return link;
+      seen.add(link);
     }
     return undefined;
   }

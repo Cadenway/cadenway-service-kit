@@ -146,6 +146,7 @@ describe('transaction connection loss', () => {
     expect(loss).toBeInstanceOf(TransactionConnectionLostError);
     expect(loss).toMatchObject({ name: 'TransactionConnectionLostError', phase: 'before-commit' });
     expect((loss as Error).cause).toBe(idle);
+    expect((loss as TransactionConnectionLostError).connectionError).toBe(idle);
     expect(causes(rejection)).toContainEqual(expect.objectContaining({ code: '25P03' }));
     expect(connection.release).toHaveBeenCalledExactlyOnceWith(true);
     expect(connect).toHaveBeenCalledOnce();
@@ -174,7 +175,7 @@ describe('transaction connection loss', () => {
     ]);
   });
 
-  it('leaves a rejection that already carries the backend error unchanged', async () => {
+  it('adds the phase without a cycle when a wrapped query rejects with the emitted error', async () => {
     const terminated = backendError('57P01', 'terminating connection due to administrator command');
     const { pool } = fakeConnection((statement, connection) => {
       if (statement !== 'select 2') return undefined;
@@ -188,10 +189,37 @@ describe('transaction connection loss', () => {
       })
       .catch((error: unknown) => error);
 
-    expect(causes(rejection)).toEqual([expect.any(Error), terminated]);
+    const chain: unknown[] = causes(rejection);
+    expect(chain).toEqual([
+      expect.any(Error),
+      terminated,
+      expect.any(TransactionConnectionLostError),
+    ]);
+    expect(chain[2]).toMatchObject({ phase: 'before-commit', connectionError: terminated });
+    expect((chain[2] as Error).cause).toBeUndefined();
   });
 
-  it('reports a connection lost once COMMIT was sent as of unknown outcome', async () => {
+  it('reaches the before-commit phase when the active query rejects with the emitted socket error', async () => {
+    const reset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    const { pool } = fakeConnection((statement, connection) => {
+      if (statement !== 'select 2') return undefined;
+      connection.emit('error', reset);
+      return reset;
+    });
+
+    const rejection: unknown = await new SystemTransactionRunner(pool)
+      .run(async (scope: TransactionScope) => {
+        await scope.client.query('select 2');
+      })
+      .catch((error: unknown) => error);
+
+    expect(rejection).toBe(reset);
+    expect(reset.cause).toBeInstanceOf(TransactionConnectionLostError);
+    expect(reset.cause).toMatchObject({ phase: 'before-commit', connectionError: reset });
+    expect((reset.cause as Error).cause).toBeUndefined();
+  });
+
+  it('reaches the commit-sent phase when the in-flight COMMIT rejects with the emitted socket error', async () => {
     const lost = new Error('Connection terminated unexpectedly');
     const { pool } = fakeConnection((statement, connection) => {
       if (statement !== 'COMMIT') return undefined;
@@ -204,8 +232,19 @@ describe('transaction connection loss', () => {
       .catch((error: unknown) => error);
 
     expect(rejection).toBe(lost);
-    expect(lost.cause).toBeUndefined();
+    const links: unknown[] = [];
+    for (
+      let link: unknown = rejection;
+      link instanceof Error && links.length < 10;
+      link = link.cause
+    ) {
+      links.push(link);
+    }
+    expect(links).toEqual([lost, expect.any(TransactionConnectionLostError)]);
+    expect(links[1]).toMatchObject({ phase: 'commit-sent', connectionError: lost });
+  });
 
+  it('keeps a distinct emitted error as the cause of a commit-sent loss', async () => {
     const reset = backendError('57P01', 'terminating connection due to administrator command');
     const { pool: other } = fakeConnection((statement, connection) => {
       if (statement !== 'COMMIT') return undefined;
