@@ -55,6 +55,106 @@ export class TransactionAbortedError extends Error {
 }
 
 /**
+ * Type TransactionConnectionPhase
+ *
+ * @description
+ * Point of a transaction attempt at which its connection failed. `before-commit`: the runner had
+ * not sent `COMMIT`, so PostgreSQL did not commit the attempt. `commit-sent`: `COMMIT` was sent
+ * and the runner had processed no reply to it, so the outcome is unknown.
+ *
+ * @type {'before-commit' | 'commit-sent'}
+ */
+export type TransactionConnectionPhase = 'before-commit' | 'commit-sent';
+
+/**
+ * Class TransactionConnectionLostError
+ *
+ * @description
+ * Records the first error the PostgreSQL client emitted while a runner held it in a transaction:
+ * usually the backend's fatal error (for example SQLSTATE `25P03` after
+ * `idle_in_transaction_session_timeout`, or `57P01` after a termination), or the socket failure.
+ * The runner never throws it directly: it appends it to the cause chain of the error the attempt
+ * rejects with, and keeps that error's class and message.
+ */
+export class TransactionConnectionLostError extends Error {
+  // #region Properties
+  /**
+   * Property phase
+   *
+   * @description
+   * Whether the connection failed before the runner sent `COMMIT` or after.
+   *
+   * @type {TransactionConnectionPhase}
+   * @readonly
+   */
+  public readonly phase: TransactionConnectionPhase;
+  // #endregion
+
+  // #region Constructor
+  /**
+   * Constructor
+   *
+   * @description
+   * Wraps the error the client emitted, kept as `cause` with its SQLSTATE `code` intact.
+   *
+   * @param {TransactionConnectionPhase} phase - Point of the attempt at which the connection failed.
+   * @param {unknown} cause - First error the client emitted during the attempt.
+   * @constructor
+   */
+  public constructor(phase: TransactionConnectionPhase, cause: unknown) {
+    super(
+      phase === 'before-commit'
+        ? 'The database connection failed before COMMIT was sent: the transaction was not committed.'
+        : 'The database connection failed after COMMIT was sent: the outcome of the transaction is unknown.',
+      { cause },
+    );
+    this.name = 'TransactionConnectionLostError';
+    this.phase = phase;
+  }
+  // #endregion
+}
+
+/**
+ * Function attachConnectionLoss
+ *
+ * @description
+ * Appends the connection loss at the end of the cause chain of an attempt's rejection, so callers
+ * keep the error they catch today and can still find the backend error. The rejection is left as
+ * is when its chain already holds the emitted error or a connection loss, ends with a non-object
+ * cause or a cycle, or when its last link is not an extensible object.
+ *
+ * @param {unknown} rejection - Error the work, the commit or the runner rejects the attempt with.
+ * @param {TransactionConnectionLostError} loss - Connection loss recorded during the attempt.
+ */
+function attachConnectionLoss(rejection: unknown, loss: TransactionConnectionLostError): void {
+  const seen: Set<object> = new Set<object>();
+  let last: object | undefined;
+  let current: unknown = rejection;
+  while (typeof current === 'object' && current !== null) {
+    if (
+      seen.has(current) ||
+      current === loss.cause ||
+      current instanceof TransactionConnectionLostError
+    ) {
+      return;
+    }
+    seen.add(current);
+    last = current;
+    current = 'cause' in current ? current.cause : undefined;
+  }
+  if (last === undefined || current !== undefined || !Object.isExtensible(last)) {
+    return;
+  }
+  // Same attributes as the `cause` that the Error constructor defines.
+  Reflect.defineProperty(last, 'cause', {
+    value: loss,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+}
+
+/**
  * Function acquireConnection
  *
  * @description
@@ -86,7 +186,9 @@ async function acquireConnection(
  *
  * @description
  * Acquires a connection, sets its transaction-local RLS parameters, and runs the callback.
- * Invalidates the scope before commit or rollback and discards a connection that failed.
+ * Invalidates the scope before commit or rollback and discards a connection that failed. When the
+ * client emitted an error during the attempt, the rejection's cause chain ends with a
+ * `TransactionConnectionLostError` holding the first such error and the phase it occurred in.
  *
  * @param {Pool} pool - PostgreSQL pool that owns the checked-out connection.
  * @param {TSchema | undefined} schema - Optional Drizzle schema for the scoped database.
@@ -109,10 +211,18 @@ export async function executeTransaction<TSchema extends DatabaseSchema, TResult
   const started: number = performance.now();
   let open: boolean = true;
   let broken: boolean = false;
+  let commitSent: boolean = false;
+  let loss: TransactionConnectionLostError | undefined;
   let outcome: 'success' | 'error' = 'error';
-  // The pool removes its own error listener while a connection is checked out.
-  const onConnectionError: () => void = (): void => {
+  // The pool removes its own error listener while a connection is checked out. A backend error
+  // that arrives between statements is only emitted here, and every later query then rejects with
+  // a generic error: keep the first one so the rejection can carry it.
+  const onConnectionError: (error: unknown) => void = (error: unknown): void => {
     broken = true;
+    loss ??= new TransactionConnectionLostError(
+      commitSent ? 'commit-sent' : 'before-commit',
+      error,
+    );
   };
   connection.on('error', onConnectionError);
   try {
@@ -144,6 +254,7 @@ export async function executeTransaction<TSchema extends DatabaseSchema, TResult
       work,
     );
     open = false;
+    commitSent = true;
     const committed: { command: string } = await connection.query('COMMIT');
     if (committed.command === 'ROLLBACK') {
       throw new TransactionAbortedError();
@@ -156,6 +267,9 @@ export async function executeTransaction<TSchema extends DatabaseSchema, TResult
       await connection.query('ROLLBACK');
     } catch {
       broken = true;
+    }
+    if (loss !== undefined) {
+      attachConnectionLoss(error, loss);
     }
     throw error;
   } finally {
