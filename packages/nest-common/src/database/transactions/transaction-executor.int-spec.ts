@@ -13,7 +13,7 @@ import { SystemTransactionRunner } from './system-transaction-runner.js';
 import { TenantTransactionRunner } from './tenant-transaction-runner.js';
 import { assertNoActiveTransaction, getActiveTransaction } from './transaction-context.js';
 import type { TransactionScope } from './transaction-contracts.js';
-import { TransactionAbortedError } from './transaction-executor.js';
+import { TransactionAbortedError, TransactionConnectionLostError } from './transaction-executor.js';
 
 /**
  * Constant ATELIER_NORD
@@ -377,6 +377,50 @@ describe('PostgreSQL transactions', () => {
         titles(await scope.client.query('select title from tasks')),
       );
       expect(after).toHaveLength(3);
+    } finally {
+      await single.end();
+    }
+  });
+
+  it('keeps the idle-in-transaction timeout in the cause of the rejection, before commit', async () => {
+    const single: pg.Pool = new pg.Pool({
+      connectionString: database.appUrl,
+      max: 1,
+      options: '-c idle_in_transaction_session_timeout=200',
+    });
+    single.on('error', () => undefined);
+    const runner: SystemTransactionRunner = new SystemTransactionRunner(single);
+    try {
+      const rejection: unknown = await runner
+        .run(async (scope: TransactionScope) => {
+          await scope.client.query('insert into tasks (organization_id, title) values ($1, $2)', [
+            ATELIER_NORD,
+            'idle-write',
+          ]);
+          await new Promise<void>((resolve) => setTimeout(resolve, 500));
+          await scope.client.query('select 1');
+        })
+        .catch((error: unknown) => error);
+
+      const chain: unknown[] = [];
+      for (
+        let current: unknown = rejection;
+        typeof current === 'object' && current !== null && !chain.includes(current);
+        current = 'cause' in current ? current.cause : undefined
+      ) {
+        chain.push(current);
+      }
+      expect(chain).toContainEqual(expect.objectContaining({ code: '25P03' }));
+      expect(chain).toContainEqual(
+        expect.objectContaining({ name: 'TransactionConnectionLostError', phase: 'before-commit' }),
+      );
+      expect(chain.find((link) => link instanceof TransactionConnectionLostError)).toBeDefined();
+      expect(scopeTitles(await database.admin.query('select title from tasks'))).not.toContain(
+        'idle-write',
+      );
+      await expect(
+        runner.run(async (scope: TransactionScope) => (await scope.client.query('select 1')).rows),
+      ).resolves.toHaveLength(1);
     } finally {
       await single.end();
     }

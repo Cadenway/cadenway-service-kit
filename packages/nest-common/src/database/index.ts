@@ -43,4 +43,8 @@ export type {
   TransactionOptions,
   TransactionScope,
 } from './transactions/transaction-contracts.js';
-export { TransactionAbortedError } from './transactions/transaction-executor.js';
+export {
+  TransactionAbortedError,
+  TransactionConnectionLostError,
+  type TransactionConnectionPhase,
+} from './transactions/transaction-executor.js';
