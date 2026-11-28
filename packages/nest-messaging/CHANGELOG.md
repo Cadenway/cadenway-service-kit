@@ -1,5 +1,12 @@
 # @cadenway/nest-messaging
 
+## 0.9.1
+
+### Patch Changes
+
+- Updated dependencies [cab9dbe]
+  - @cadenway/nest-common@0.15.0
+
 ## 0.9.0
 
 ### Minor Changes
