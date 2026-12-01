@@ -92,6 +92,7 @@ import type { JobEnqueueOptions as RuntimeJobEnqueueOptions } from '@cadenway/ne
 import type { JobQueueDeclaration } from '@cadenway/nest-jobs/provisioning';
 import type {
   ConsumerAdvisoryStreamObservation,
+  ConsumerAdvisorySubjectMatch,
   DeadLetterAdvisoriesOptions,
   EventConsumers,
   EventStreamProgress,
@@ -153,7 +154,14 @@ const advisoryClear: Promise<boolean> = messagingConnection.isConsumerAdvisorySt
   ['test__relay'],
   AbortSignal.timeout(1000),
 );
-void [config, attempts, webhookOptions, runtimeEnqueue, groupedQueue, durableOptions, privacyOptions, stopWatching, caughtUp, caughtUpWithoutSignal, progress, progressWithoutSignal, advisoryClear, advisoryState, advisoryStateWithoutSignal];
+const coversMatch: ConsumerAdvisorySubjectMatch = 'covers';
+const advisoryCovered: Promise<ConsumerAdvisoryStreamObservation> = messagingConnection.consumerAdvisoryStreamState(
+  'TEST_ADVISORIES', 'EVENTS', ['test__relay'], undefined, { subjectMatch: coversMatch },
+);
+const advisoryClearCovered: Promise<boolean> = messagingConnection.isConsumerAdvisoryStreamClear(
+  'TEST_ADVISORIES', 'EVENTS', ['test__relay'], AbortSignal.timeout(1000), { subjectMatch: 'exact' },
+);
+void [config, attempts, webhookOptions, runtimeEnqueue, groupedQueue, durableOptions, privacyOptions, stopWatching, caughtUp, caughtUpWithoutSignal, progress, progressWithoutSignal, advisoryClear, advisoryState, advisoryStateWithoutSignal, advisoryCovered, advisoryClearCovered];
 `,
   );
   const released = Object.fromEntries(

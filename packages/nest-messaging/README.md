@@ -397,7 +397,7 @@ consumer resets or stream administration with the rebuild.
 
 ### Terminal consumer advisory guard
 
-`MessagingConnection.isConsumerAdvisoryStreamClear(advisoryStream, eventStream, durables, signal?)`
+`MessagingConnection.isConsumerAdvisoryStreamClear(advisoryStream, eventStream, durables, signal?, options?)`
 checks a persistent operational stream provisioned by the broker operator. Pass trusted
 configuration for a single event stream and one to 32 distinct **full** durable names
 (`<service>__<handler>`). Names must contain only letters, digits, underscores or hyphens and
@@ -415,7 +415,7 @@ the failure, the operator deletes only the inspected advisory's stream sequence.
 that replaced it during reconciliation keeps the guard closed. Provision the stream before the
 protected consumers start.
 
-`MessagingConnection.consumerAdvisoryStreamState(advisoryStream, eventStream, durables, signal?)`
+`MessagingConnection.consumerAdvisoryStreamState(advisoryStream, eventStream, durables, signal?, options?)`
 returns an observation with `state`, `lastSequence` and `createdAt` from the same available
 interval. The state is `clear` for an empty latch, `held` for a matching latch with an advisory,
 and `unknown` when the state cannot be established. `lastSequence` and `createdAt` are null for
@@ -443,6 +443,26 @@ service certifies against it: grant services only stream info on the latch, let 
 create or edit it, add subjects without removing any, and stop monitoring a subject only by
 recreating the latch, which changes `createdAt`. Any other configuration change, or any period in
 which capture cannot be established, invalidates every certification that depends on the latch.
+
+#### Shared latch during a rolling deploy
+
+Both methods take an optional last argument, `{ subjectMatch }`, of type
+`ConsumerAdvisorySubjectMatch`. The default, `'exact'`, requires the latch to capture exactly the
+two terminal advisory subjects of each configured durable. With `'covers'`, the latch must still
+capture every configured subject and keep every other latch setting above, but it may also capture
+the terminal advisory subjects of other durables of the same event stream. Each subject must be a
+literal `$JS.EVENT.ADVISORY.CONSUMER.{MAX_DELIVERIES,MSG_TERMINATED}.<eventStream>.<durable>`,
+with no wildcard, duplicate, other event stream or other subject, and the latch may capture at
+most 64 durables (128 subjects). A retained advisory always holds the latch, including one from a
+durable that the calling replica does not run, so every replica sharing the latch closes its guard
+until the operator clears it.
+
+Use `'covers'` when replicas that gate on different durable sets must read one latch, as during a
+rolling deploy that adds a gating durable. First ship replicas that check with `'covers'` against
+the unchanged latch. Then add the new durable's two subjects to the latch, without removing any.
+Finally deploy the release that enables and gates on the new durable. With `'exact'`, a replica
+reports `unknown` as soon as the latch captures a subject it does not configure. Covered subjects
+follow the rules above: stop monitoring one only by recreating the latch.
 
 The boolean probe returns `false` when there is an advisory, the stream is missing or its configuration
 does not match, or the check is invalid, interrupted or unsuccessful. Cancellation stops waiting.

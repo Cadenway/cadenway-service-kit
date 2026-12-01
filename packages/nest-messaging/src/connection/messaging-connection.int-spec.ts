@@ -481,6 +481,66 @@ describe('messaging connection on a real NATS server', () => {
     }
   }, 60_000);
 
+  it('lets replicas with different gating durables share one latch under the covers match', async () => {
+    const application: TestingModule = await startApplication([
+      MessagingModule.forRoot(messagingOptions(nats, isolatedNames('advisory-covers'))),
+    ]);
+    const connection = application.get(MessagingConnection);
+    const stream = 'SHARED_ADVISORIES';
+    const gating = 'search-service__index-tasks';
+    const added = 'search-service__index-documents';
+    const prefix = '$JS.EVENT.ADVISORY.CONSUMER';
+    const covers = { subjectMatch: 'covers' } as const;
+    await manager.streams.add({
+      name: stream,
+      subjects: [gating, added].flatMap((durable: string): string[] => [
+        `${prefix}.MAX_DELIVERIES.EVENTS.${durable}`,
+        `${prefix}.MSG_TERMINATED.EVENTS.${durable}`,
+      ]),
+      storage: StorageType.File,
+      retention: RetentionPolicy.Limits,
+      discard: DiscardPolicy.Old,
+      max_msgs: 1,
+      max_age: 0,
+    });
+    try {
+      await expect(
+        connection.isConsumerAdvisoryStreamClear(stream, 'EVENTS', [gating]),
+      ).resolves.toBe(false);
+      await expect(
+        connection.isConsumerAdvisoryStreamClear(stream, 'EVENTS', [gating], undefined, covers),
+      ).resolves.toBe(true);
+      await expect(
+        connection.isConsumerAdvisoryStreamClear(stream, 'EVENTS', [gating, added]),
+      ).resolves.toBe(true);
+      const clear = await connection.consumerAdvisoryStreamState(
+        stream,
+        'EVENTS',
+        [gating],
+        undefined,
+        covers,
+      );
+      expect(clear).toMatchObject({ state: 'clear', lastSequence: 0 });
+
+      client.publish(`${prefix}.MAX_DELIVERIES.EVENTS.${added}`, '{}');
+      await waitFor(
+        async (): Promise<boolean> => (await manager.streams.info(stream)).state.messages === 1,
+      );
+      await expect(
+        connection.consumerAdvisoryStreamState(stream, 'EVENTS', [gating], undefined, covers),
+      ).resolves.toEqual({ state: 'held', lastSequence: 1, createdAt: clear.createdAt });
+      await expect(
+        connection.isConsumerAdvisoryStreamClear(stream, 'EVENTS', [gating], undefined, covers),
+      ).resolves.toBe(false);
+      await expect(
+        connection.consumerAdvisoryStreamState(stream, 'EVENTS', [gating]),
+      ).resolves.toEqual({ state: 'unknown', lastSequence: null, createdAt: null });
+    } finally {
+      await manager.streams.delete(stream);
+      await application.close();
+    }
+  });
+
   it('discards an in-flight empty advisory snapshot after cancellation or a new availability epoch', async () => {
     const application: TestingModule = await startApplication([
       MessagingModule.forRoot(messagingOptions(nats, isolatedNames('advisory-cancellation'))),
