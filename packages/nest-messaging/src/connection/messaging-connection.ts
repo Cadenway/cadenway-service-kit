@@ -12,7 +12,11 @@ import { connect, type NatsConnection } from '@nats-io/transport-node';
 import { Logger, type OnApplicationShutdown } from '@nestjs/common';
 
 import type { ResolvedMessagingOptions } from '../configuration/messaging-options.js';
-import { consumerAdvisorySubjects, isConsumerAdvisoryStream } from './consumer-advisory-stream.js';
+import {
+  consumerAdvisorySubjects,
+  isConsumerAdvisoryStream,
+  type ConsumerAdvisorySubjectMatch,
+} from './consumer-advisory-stream.js';
 import { prepareStreams } from './stream-administration.js';
 
 /**
@@ -374,17 +378,28 @@ export class MessagingConnection implements NatsProbe, OnApplicationShutdown {
    * @param {string} eventStream - The event stream of all monitored durables.
    * @param {readonly string[]} durables - Between one and 32 distinct full JetStream durable names.
    * @param {AbortSignal | undefined} signal - Cancels waiting for the result.
-   * @returns {Promise<boolean>} Whether the stream has the exact latch configuration and is empty in the current available interval.
+   * @param {{ readonly subjectMatch?: ConsumerAdvisorySubjectMatch } | undefined} options - The
+   * latch subject match, `exact` by default; `covers` also accepts the terminal advisory subjects
+   * of other durables of the same event stream, and their advisories also close the guard.
+   * @returns {Promise<boolean>} Whether the stream has the latch configuration and is empty in the current available interval.
    */
   public async isConsumerAdvisoryStreamClear(
     advisoryStream: string,
     eventStream: string,
     durables: readonly string[],
     signal?: AbortSignal,
+    options?: { readonly subjectMatch?: ConsumerAdvisorySubjectMatch },
   ): Promise<boolean> {
     return (
-      (await this.consumerAdvisoryStreamState(advisoryStream, eventStream, durables, signal))
-        .state === 'clear'
+      (
+        await this.consumerAdvisoryStreamState(
+          advisoryStream,
+          eventStream,
+          durables,
+          signal,
+          options,
+        )
+      ).state === 'clear'
     );
   }
 
@@ -399,6 +414,10 @@ export class MessagingConnection implements NatsProbe, OnApplicationShutdown {
    * @param {string} eventStream - The event stream of all monitored durables.
    * @param {readonly string[]} durables - Between one and 32 distinct full JetStream durable names.
    * @param {AbortSignal | undefined} signal - Cancels waiting for the result.
+   * @param {{ readonly subjectMatch?: ConsumerAdvisorySubjectMatch } | undefined} options - The
+   * latch subject match, `exact` by default; `covers` also accepts the terminal advisory subjects
+   * of other durables of the same event stream. Any retained advisory, including one of a durable
+   * the caller does not configure, makes the latch held.
    * @returns {Promise<ConsumerAdvisoryStreamObservation>} The observed latch state, or unknown when it cannot be established.
    */
   public async consumerAdvisoryStreamState(
@@ -406,6 +425,7 @@ export class MessagingConnection implements NatsProbe, OnApplicationShutdown {
     eventStream: string,
     durables: readonly string[],
     signal?: AbortSignal,
+    options?: { readonly subjectMatch?: ConsumerAdvisorySubjectMatch },
   ): Promise<ConsumerAdvisoryStreamObservation> {
     const epoch: number | undefined = this.currentAvailabilityEpoch();
     const subjects: ReadonlySet<string> | undefined = consumerAdvisorySubjects(
@@ -427,17 +447,22 @@ export class MessagingConnection implements NatsProbe, OnApplicationShutdown {
             : addAbortListener(signal, () => {
                 resolve(UNKNOWN_ADVISORY_OBSERVATION);
               });
-        void this.readConsumerAdvisoryStream(advisoryStream, subjects, epoch, signal).then(
-          (observation: ConsumerAdvisoryStreamObservation): void => {
-            stopWatching();
-            abortListener?.[Symbol.dispose]();
-            resolve(
-              !signal?.aborted && this.currentAvailabilityEpoch() === epoch
-                ? observation
-                : UNKNOWN_ADVISORY_OBSERVATION,
-            );
-          },
-        );
+        void this.readConsumerAdvisoryStream(
+          advisoryStream,
+          eventStream,
+          subjects,
+          options?.subjectMatch ?? 'exact',
+          epoch,
+          signal,
+        ).then((observation: ConsumerAdvisoryStreamObservation): void => {
+          stopWatching();
+          abortListener?.[Symbol.dispose]();
+          resolve(
+            !signal?.aborted && this.currentAvailabilityEpoch() === epoch
+              ? observation
+              : UNKNOWN_ADVISORY_OBSERVATION,
+          );
+        });
       },
     );
   }
@@ -449,14 +474,18 @@ export class MessagingConnection implements NatsProbe, OnApplicationShutdown {
    * Uses the management request timeout. The availability epoch fences both sides of the read.
    *
    * @param {string} streamName - Name of the stream permitted by the operator.
-   * @param {ReadonlySet<string>} subjects - Expected native advisory subjects.
+   * @param {string} eventStream - The stream of the monitored consumers.
+   * @param {ReadonlySet<string>} subjects - Native advisory subjects of the configured durables.
+   * @param {ConsumerAdvisorySubjectMatch} subjectMatch - The required latch subject relation.
    * @param {number} epoch - Available interval in which the check started.
    * @param {AbortSignal | undefined} signal - Cancellation of the check.
    * @returns {Promise<ConsumerAdvisoryStreamObservation>} The matching latch state, or unknown on failure.
    */
   private async readConsumerAdvisoryStream(
     streamName: string,
+    eventStream: string,
     subjects: ReadonlySet<string>,
+    subjectMatch: ConsumerAdvisorySubjectMatch,
     epoch: number,
     signal?: AbortSignal,
   ): Promise<ConsumerAdvisoryStreamObservation> {
@@ -466,7 +495,7 @@ export class MessagingConnection implements NatsProbe, OnApplicationShutdown {
         return UNKNOWN_ADVISORY_OBSERVATION;
       }
       const info: StreamInfo = await manager.streams.info(streamName);
-      if (!isConsumerAdvisoryStream(info, streamName, subjects))
+      if (!isConsumerAdvisoryStream(info, streamName, subjects, eventStream, subjectMatch))
         return UNKNOWN_ADVISORY_OBSERVATION;
       if (info.state.messages === 0) {
         return { state: 'clear', lastSequence: info.state.last_seq, createdAt: info.created };

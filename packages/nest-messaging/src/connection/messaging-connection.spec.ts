@@ -175,6 +175,37 @@ describe('consumer advisory stream state', () => {
     ).resolves.toBe(false);
   });
 
+  it('checks a shared latch that captures more durables only under the covers match', async () => {
+    const info = latchInfo(1);
+    info.config.subjects.push(
+      '$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.EVENTS.service__other',
+      '$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED.EVENTS.service__other',
+    );
+    const connection = connectionWithInfo(() => Promise.resolve(info));
+    await expect(
+      connection.consumerAdvisoryStreamState('LATCH', 'EVENTS', ['service__handler']),
+    ).resolves.toEqual({ state: 'unknown', lastSequence: null, createdAt: null });
+    await expect(
+      connection.consumerAdvisoryStreamState('LATCH', 'EVENTS', ['service__handler'], undefined, {
+        subjectMatch: 'exact',
+      }),
+    ).resolves.toEqual({ state: 'unknown', lastSequence: null, createdAt: null });
+    await expect(
+      connection.consumerAdvisoryStreamState('LATCH', 'EVENTS', ['service__handler'], undefined, {
+        subjectMatch: 'covers',
+      }),
+    ).resolves.toEqual({ state: 'held', lastSequence: 1, createdAt: LATCH_CREATED });
+    info.state.messages = 0;
+    await expect(
+      connection.isConsumerAdvisoryStreamClear('LATCH', 'EVENTS', ['service__handler'], undefined, {
+        subjectMatch: 'covers',
+      }),
+    ).resolves.toBe(true);
+    await expect(
+      connection.isConsumerAdvisoryStreamClear('LATCH', 'EVENTS', ['service__handler']),
+    ).resolves.toBe(false);
+  });
+
   it('stops waiting when a held snapshot is aborted', async () => {
     let finish!: (info: StreamInfo) => void;
     const connection = connectionWithInfo(
