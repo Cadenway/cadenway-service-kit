@@ -4,6 +4,7 @@ description: "Use to review @cadenway/nest-messaging for lost or duplicated even
 tools: Skill, Read, Grep, Glob, Bash
 model: opus
 effort: xhigh
+color: yellow
 ---
 
 ## Assignment and execution boundaries
