@@ -4,6 +4,7 @@ description: "Use to prepare a release of cadenway-service-kit: changeset levels
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: sonnet
 effort: medium
+color: orange
 ---
 
 ## Assignment and execution boundaries

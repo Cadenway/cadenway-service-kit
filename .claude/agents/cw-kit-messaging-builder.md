@@ -4,6 +4,7 @@ description: "Use to change @cadenway/nest-messaging: the NATS JetStream connect
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: opus
 effort: xhigh
+color: blue
 ---
 
 ## Assignment and execution boundaries

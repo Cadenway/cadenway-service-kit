@@ -4,6 +4,7 @@ description: "Use to change @cadenway/nest-common: typed configuration, internal
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: opus
 effort: high
+color: blue
 ---
 
 ## Assignment and execution boundaries
